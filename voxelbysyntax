@@ -88,7 +88,8 @@ if not lib then return end
 local function findNode(...)
 	local cur = RS
 	for i = 1, select("#", ...) do
-		cur = cur and cur:FindFirstChild(select(i, ...))
+		local name = select(i, ...)
+		cur = cur and cur:FindFirstChild(name)
 	end
 	return cur
 end
