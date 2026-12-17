@@ -85,6 +85,20 @@ end
 local lib = loadLib("https://raw.githubusercontent.com/quantumdingle123/GUILib/main/SyntaxisLib.lua")
 if not lib then return end
 
+local function elevate()
+	if type(setthreadidentity) == "function" then
+		pcall(setthreadidentity, 7)
+	elseif type(set_thread_identity) == "function" then
+		pcall(set_thread_identity, 7)
+	elseif type(setidentity) == "function" then
+		pcall(setidentity, 7)
+	elseif syn ~= nil and type(syn) == "table" and type(syn.set_thread_identity) == "function" then
+		pcall(syn.set_thread_identity, 7)
+	elseif lib and lib.Utils and lib.Utils.ElevateIdentity then
+		lib.Utils:ElevateIdentity(7)
+	end
+end
+
 local function findNode(...)
 	local cur = RS
 	for i = 1, select("#", ...) do
@@ -98,6 +112,7 @@ local function reqMod(...)
 	local mod = findNode(...)
 	if not mod or not mod:IsA("ModuleScript") then return nil end
 	local ok, res = pcall(require, mod)
+	elevate()
 	if not ok then
 		bark("require", mod.Name .. ": " .. tostring(res))
 		return nil
@@ -220,7 +235,10 @@ end
 local function scanChunk(reg, chName, idSet)
 	if not (chkSys and coordMod) then return nil end
 	local cd = chkSys.readChunkData(reg, chName)
-	if type(cd) ~= "table" then return nil end
+	if type(cd) ~= "table" then
+		elevate()
+		return nil
+	end
 
 	local org = coordMod.coordinatesOffsetFromRegionName(reg) + coordMod.coordinatesOffsetFromChunkName(chName)
 	local ox, oy, oz = org.X, org.Y, org.Z
@@ -291,6 +309,7 @@ local function scanChunk(reg, chName, idSet)
 		end
 	end
 
+	elevate()
 	return found
 end
 
@@ -299,13 +318,16 @@ local function stillBlock(x, y, z, baseId, idSet)
 	if not (blkSys and blkState and mutType) then return true, baseId end
 	local ok, st, stType = pcall(blkSys.getBlockState, Vector3.new(x, y, z), true)
 	if not ok then
+		elevate()
 		bark("blockState", st)
 		return true, baseId
 	end
 	if st and (stType == mutType or blkState.isClientPredicted(st)) then
 		local realId = blkState.getBlockId(st)
+		elevate()
 		return idSet[realId] ~= nil, realId
 	end
+	elevate()
 	return true, baseId
 end
 
@@ -482,6 +504,7 @@ local function readPlrHp(p, ch)
 		end
 	end
 
+	elevate()
 	return hp, maxHp, abs
 end
 
@@ -501,6 +524,7 @@ local function syncPlrEntry(espSelf, entry, instant)
 	local hp, maxHp, abs = readPlrHp(entry.Player, entry.Model)
 	local ratio = math.clamp(hp / math.max(maxHp, 1), 0, 1)
 	if instant or math.abs(ratio - (entry.LastRatio or -1)) >= 0.001 then
+		elevate()
 		espSelf:_animateHealth(entry, ratio, instant)
 	end
 	return hp, abs
@@ -512,17 +536,26 @@ local function bindPlrHp(espSelf, entry)
 	if p then
 		for _, attr in { "health", "maxHealth", "absorption", "absorptionUntil" } do
 			table.insert(entry.Conns, p:GetAttributeChangedSignal(attr):Connect(function()
-				if espSelf._alive then syncPlrEntry(espSelf, entry, false) end
+				if espSelf._alive then
+					elevate()
+					syncPlrEntry(espSelf, entry, false)
+				end
 			end))
 		end
 	end
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 	if hum and (not p or p:GetAttribute("health") == nil) and ch:GetAttribute("health") == nil then
 		table.insert(entry.Conns, hum.HealthChanged:Connect(function()
-			if espSelf._alive then syncPlrEntry(espSelf, entry, false) end
+			if espSelf._alive then
+				elevate()
+				syncPlrEntry(espSelf, entry, false)
+			end
 		end))
 		table.insert(entry.Conns, hum:GetPropertyChangedSignal("MaxHealth"):Connect(function()
-			if espSelf._alive then syncPlrEntry(espSelf, entry, false) end
+			if espSelf._alive then
+				elevate()
+				syncPlrEntry(espSelf, entry, false)
+			end
 		end))
 	end
 	syncPlrEntry(espSelf, entry, true)
@@ -579,6 +612,7 @@ local function readMobHp(m, e)
 
 	if type(entSys) == "table" and type(entSys.readEntityData) == "function" then
 		local okD, payload = pcall(entSys.readEntityData, m)
+		elevate()
 		if okD and type(payload) == "table" then
 			if tonumber(payload.health) ~= nil then hp = tonumber(payload.health) end
 			if tonumber(payload.maxHealth) ~= nil and tonumber(payload.maxHealth) > 0 then
@@ -993,6 +1027,7 @@ local function startOreEsp()
 			end
 
 			table.sort(cands, function(a, b) return a[5] < b[5] end)
+			elevate()
 
 			local keep = {}
 			local n = math.min(#cands, cfg.oreMax)
@@ -1218,6 +1253,7 @@ local function startChestEsp()
 			end
 
 			table.sort(cands, function(a, b) return a[6] < b[6] end)
+			elevate()
 
 			local keep = {}
 			local n = math.min(#cands, cfg.chestMax)
@@ -1294,6 +1330,7 @@ local function parseDrop(d)
 	local fallbackName = (id and type(itemUtils) == "table" and type(itemUtils.getItemName) == "function")
 		and itemUtils.getItemName(id)
 		or nil
+	elevate()
 
 	local displayName = customName
 		or (info and (info.displayName or info.name))
@@ -1479,32 +1516,10 @@ local win = lib:CreateWindow({
 	State = uiState,
 })
 
-local plrEsp = lib:CreateESP({
-	Window = win,
-	Enabled = false,
-	ShowHealthBar = cfg.plrHpBar,
-	ShowCorners = cfg.plrCorners,
-	ShowIcon = cfg.plrIcon,
-	IncludeNPCs = false,
-	MaxDistance = cfg.plrDist,
-	SyncTheme = true,
-})
-
-if plrEsp then
-	plrEsp._bindHumanoid = bindPlrHp
-	local existing = {}
-	for model, entry in plrEsp._entries do
-		existing[#existing + 1] = { model, entry.Player }
-	end
-	for _, pair in existing do
-		plrEsp:_destroyEntry(pair[1])
-		if pair[2] and pair[1] and pair[1].Parent then
-			plrEsp:_trackModel(pair[1], pair[2])
-		end
-	end
-end
+local plrEsp = nil
 
 local function stopPlrEsp()
+	elevate()
 	if state.plrTask then
 		pcall(task.cancel, state.plrTask)
 		state.plrTask = nil
@@ -1518,9 +1533,11 @@ local function startPlrEsp()
 		bark("plrEsp", "SyntaxisLib ESP module unavailable")
 		return false
 	end
+	elevate()
 	plrEsp:SetEnabled(true)
 	state.plrTask = task.spawn(function()
 		while cfg.plrEsp and not state.unloaded do
+			elevate()
 			local myRp = getRoot(getChar(lp))
 			local myPos = myRp and myRp.Position or nil
 
@@ -1529,6 +1546,7 @@ local function startPlrEsp()
 				if p == lp then continue end
 				local ch = getChar(p)
 				local hp = ch and readPlrHp(p, ch) or 0
+				elevate()
 				if not ch or hp <= 0 then
 					if ch and plrEsp._entries[ch] then
 						plrEsp:_destroyEntry(ch)
@@ -1544,6 +1562,7 @@ local function startPlrEsp()
 				local entry = plrEsp._entries[ch]
 				if entry then
 					local curHp, abs = syncPlrEntry(plrEsp, entry, false)
+					elevate()
 					if curHp <= 0 then
 						plrEsp:_destroyEntry(ch)
 						activeModels[ch] = nil
@@ -1577,6 +1596,7 @@ end
 local function unload()
 	if state.unloaded then return end
 	state.unloaded = true
+	elevate()
 	cfg.ka = false
 	cfg.plrEsp = false
 	cfg.mobEsp = false
@@ -1823,6 +1843,39 @@ if win.ScreenGui then
 end
 
 win:Initialize()
+
+elevate()
+local okEsp, espRes = pcall(function()
+	return lib:CreateESP({
+		Window = win,
+		Enabled = false,
+		ShowHealthBar = cfg.plrHpBar,
+		ShowCorners = cfg.plrCorners,
+		ShowIcon = cfg.plrIcon,
+		IncludeNPCs = false,
+		MaxDistance = cfg.plrDist,
+		SyncTheme = true,
+	})
+end)
+if okEsp and espRes then
+	plrEsp = espRes
+	plrEsp._bindHumanoid = bindPlrHp
+	local existing = {}
+	for model, entry in plrEsp._entries do
+		existing[#existing + 1] = { model, entry.Player }
+	end
+	for _, pair in existing do
+		elevate()
+		plrEsp:_destroyEntry(pair[1])
+		if pair[2] and pair[1] and pair[1].Parent then
+			elevate()
+			plrEsp:_trackModel(pair[1], pair[2])
+		end
+	end
+elseif not okEsp then
+	bark("plrEsp", espRes)
+end
+
 win:Notify({
 	Title = "Syntaxis Voxel",
 	Content = "Loaded cleanly. Press RightControl to toggle.",
