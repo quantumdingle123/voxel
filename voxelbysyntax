@@ -1,0 +1,1829 @@
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local Http = game:GetService("HttpService")
+
+local lp = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local lastErr = {}
+local function bark(tag, msg)
+	local k = tag .. tostring(msg)
+	if lastErr[k] and os.clock() - lastErr[k] < 5 then return end
+	lastErr[k] = os.clock()
+	warn("[Syntaxis Error][" .. tag .. "]", msg)
+end
+
+local okEnv, envRes = pcall(function()
+	return type(getgenv) == "function" and getgenv() or nil
+end)
+local env = (okEnv and type(envRes) == "table") and envRes or _G
+
+for _, k in { "_voxelBySyntaxOff", "_mhOff", "_oreOff", "_cEspOff", "_pEspOff", "_mEspOff", "_dEspOff" } do
+	if type(env[k]) == "function" then
+		pcall(env[k])
+		env[k] = nil
+	end
+end
+
+local function nukeTerrainAtts()
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if not terrain then return end
+	for _, ch in terrain:GetChildren() do
+		if ch:IsA("Attachment") and ch.Name == "_cEspAtt" then
+			pcall(function() ch:Destroy() end)
+		end
+	end
+end
+nukeTerrainAtts()
+
+local function getReq()
+	if type(request) == "function" then return request end
+	if type(http_request) == "function" then return http_request end
+	if syn ~= nil and type(syn) == "table" and type(syn.request) == "function" then return syn.request end
+	if http ~= nil and type(http) == "table" and type(http.request) == "function" then return http.request end
+	return nil
+end
+
+local function loadLib(url)
+	local reqFn = getReq()
+	local body, err
+	for i = 1, 3 do
+		local ok, res = pcall(function() return game:HttpGet(url) end)
+		if ok and type(res) == "string" and #res > 0 and res:sub(1, 1) ~= "<" and res ~= "404: Not Found" then
+			body = res
+			break
+		elseif not ok then
+			err = res
+		end
+		if reqFn then
+			local okR, r = pcall(reqFn, { Url = url, Method = "GET" })
+			if okR and type(r) == "table" and type(r.Body) == "string" and #r.Body > 0 and r.Body:sub(1, 1) ~= "<" then
+				body = r.Body
+				break
+			elseif not okR then
+				err = r
+			end
+		end
+		if i < 3 then task.wait(0.2 * i) end
+	end
+	if not body then
+		bark("lib", "http fetch failed: " .. tostring(err))
+		return nil
+	end
+	local fn, compileErr = loadstring(body)
+	if type(fn) ~= "function" then
+		bark("lib", "compile failed: " .. tostring(compileErr))
+		return nil
+	end
+	local okRun, mod = pcall(fn)
+	if not okRun or type(mod) ~= "table" then
+		bark("lib", "init failed: " .. tostring(mod))
+		return nil
+	end
+	return mod
+end
+
+local lib = loadLib("https://raw.githubusercontent.com/quantumdingle123/GUILib/main/SyntaxisLib.lua")
+if not lib then return end
+
+local function findNode(...)
+	local cur = RS
+	for i = 1, select("#", ...) do
+		cur = cur and cur:FindFirstChild(select(i, ...))
+	end
+	return cur
+end
+
+local function reqMod(...)
+	local mod = findNode(...)
+	if not mod or not mod:IsA("ModuleScript") then return nil end
+	local ok, res = pcall(require, mod)
+	if not ok then
+		bark("require", mod.Name .. ": " .. tostring(res))
+		return nil
+	end
+	return res
+end
+
+local cursorMod = reqMod("Libs", "Cursor")
+local worldSys = reqMod("Systems", "WorldSystem")
+local safeZoneVal = findNode("Client", "States", "InSafeZone")
+local blkSys = reqMod("Systems", "BlocksSystem")
+local chkSys = reqMod("Systems", "ChunksSystem")
+local blkData = reqMod("Systems", "BlocksSystem", "Configuration", "BlocksData")
+local blkState = reqMod("Libs", "BlockState")
+local coordMod = reqMod("Libs", "Coordinates")
+local cmbSys = reqMod("Systems", "CombatSystem")
+local cmbCfg = reqMod("Systems", "CombatSystem", "Configuration")
+local entSys = reqMod("Systems", "EntitiesSystem")
+local itemsData = reqMod("Systems", "ItemsSystem", "Configuration", "ItemsData") or {}
+local itemUtils = reqMod("Systems", "ItemsSystem", "ItemUtils")
+
+local okRenv, renvRes = pcall(function()
+	return type(getrenv) == "function" and getrenv() or nil
+end)
+local gameShared = (okRenv and type(renvRes) == "table" and type(renvRes.shared) == "table") and renvRes.shared or shared
+
+local cfg = {
+	ka = false,
+	kaPlrs = true,
+	kaMobs = true,
+	kaLos = true,
+	kaRange = 13.5,
+	kaCone = 45,
+
+	plrEsp = false,
+	plrCorners = true,
+	plrHpBar = true,
+	plrIcon = false,
+	plrDistTag = true,
+	plrDist = 1500,
+
+	mobEsp = false,
+	mobPassive = true,
+	mobPets = false,
+	mobDist = 400,
+	bossDist = 1500,
+
+	oreEsp = false,
+	oreCoal = false,
+	oreDist = 48,
+	oreMax = 180,
+	oreFilter = { All = true },
+
+	chestEsp = false,
+	chestSpawners = true,
+	chestFurnaces = false,
+	chestDist = 72,
+	chestMax = 120,
+
+	dropsEsp = false,
+	dropsValuable = false,
+	dropsDist = 500,
+}
+
+local state = {
+	unloaded = false,
+	kaHooked = false,
+	minDot = math.cos(math.rad(cfg.kaCone)),
+	aimTgt = nil,
+	aimExp = 0,
+	plrTask = nil,
+	mobTask = nil,
+	oreTask = nil,
+	chestTask = nil,
+	dropsTask = nil,
+}
+
+local uiState = {
+	themeName = "Sapphire",
+}
+
+local function safeGui(name)
+	local gui = Instance.new("ScreenGui")
+	gui.Name = name
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	if lib.Utils and lib.Utils.SafeParentScreenGui then
+		local ok, err = lib.Utils:SafeParentScreenGui(gui)
+		if ok and gui.Parent then return gui end
+		if not ok then bark("gui", err) end
+	end
+	gui.Parent = lp:WaitForChild("PlayerGui")
+	return gui
+end
+
+local function getChar(p)
+	if p.Character and p.Character.Parent then return p.Character end
+	local chs = workspace:FindFirstChild("Characters")
+	return chs and chs:FindFirstChild(p.Name) or nil
+end
+
+local function getRoot(inst)
+	if not inst then return nil end
+	if inst:IsA("BasePart") then return inst end
+	return inst.PrimaryPart
+		or inst:FindFirstChild("HumanoidRootPart")
+		or inst:FindFirstChild("Hitbox")
+		or inst:FindFirstChild("PrimaryPart")
+		or inst:FindFirstChildWhichIsA("BasePart")
+end
+
+local function hpCol(pct)
+	if pct > 0.5 then
+		return Color3.fromRGB(255, 220, 60):Lerp(Color3.fromRGB(70, 235, 100), (pct - 0.5) * 2)
+	end
+	return Color3.fromRGB(245, 55, 55):Lerp(Color3.fromRGB(255, 220, 60), pct * 2)
+end
+
+local function scanChunk(reg, chName, idSet)
+	if not (chkSys and coordMod) then return nil end
+	local cd = chkSys.readChunkData(reg, chName)
+	if type(cd) ~= "table" then return nil end
+
+	local org = coordMod.coordinatesOffsetFromRegionName(reg) + coordMod.coordinatesOffsetFromChunkName(chName)
+	local ox, oy, oz = org.X, org.Y, org.Z
+	local found = {}
+
+	if cd.packedSections then
+		for sIdx = 1, 16 do
+			local sec = cd.packedSections[sIdx]
+			if type(sec) == "table" and sec.data then
+				local baseY = oy + (sIdx - 1) * 16
+				local pal = sec.palette
+				if pal then
+					local hitByte = nil
+					for pIdx, bid in ipairs(pal) do
+						if idSet[bid] then
+							hitByte = hitByte or {}
+							hitByte[pIdx - 1] = bid
+						end
+					end
+					if hitByte then
+						local buf = sec.data
+						for idx = 0, 4095 do
+							local bid = hitByte[buffer.readu8(buf, idx)]
+							if bid then
+								local lx = idx // 256
+								local lz = (idx // 16) % 16
+								local ly = idx % 16
+								found[#found + 1] = { ox + lx, baseY + ly, oz + lz, bid }
+							end
+						end
+					end
+				else
+					local buf = sec.data
+					for idx = 0, 4095 do
+						local bid = buffer.readu16(buf, idx * 2)
+						if idSet[bid] then
+							local lx = idx // 256
+							local lz = (idx // 16) % 16
+							local ly = idx % 16
+							found[#found + 1] = { ox + lx, baseY + ly, oz + lz, bid }
+						end
+					end
+				end
+			end
+		end
+	elseif cd.packedBlocks then
+		local buf = cd.packedBlocks
+		for idx = 0, 65535 do
+			local bid = buffer.readu16(buf, idx * 2)
+			if idSet[bid] then
+				local lx = idx // 4096
+				local lz = (idx // 256) % 16
+				local y = idx % 256
+				found[#found + 1] = { ox + lx, oy + y, oz + lz, bid }
+			end
+		end
+	elseif cd.blocks then
+		for k, bid in pairs(cd.blocks) do
+			if idSet[bid] then
+				local idx = tonumber(k)
+				if idx then
+					local lx = idx // 4096
+					local lz = (idx // 256) % 16
+					local y = idx % 256
+					found[#found + 1] = { ox + lx, oy + y, oz + lz, bid }
+				end
+			end
+		end
+	end
+
+	return found
+end
+
+local mutType = blkSys and blkSys.BlockStateType and blkSys.BlockStateType.Mutation
+local function stillBlock(x, y, z, baseId, idSet)
+	if not (blkSys and blkState and mutType) then return true, baseId end
+	local ok, st, stType = pcall(blkSys.getBlockState, Vector3.new(x, y, z), true)
+	if not ok then
+		bark("blockState", st)
+		return true, baseId
+	end
+	if st and (stType == mutType or blkState.isClientPredicted(st)) then
+		local realId = blkState.getBlockId(st)
+		return idSet[realId] ~= nil, realId
+	end
+	return true, baseId
+end
+
+local oldHover = cursorMod and cursorMod.getHoveredCharacterOrEntity or nil
+local oldAim = cursorMod and cursorMod.getAimRay or nil
+
+local losParams = RaycastParams.new()
+losParams.FilterType = Enum.RaycastFilterType.Include
+losParams.RespectCanCollide = true
+
+local function hasLos(a, b)
+	if not cfg.kaLos then return true end
+	local mp = workspace:FindFirstChild("Map")
+	if not mp then return true end
+	losParams.FilterDescendantsInstances = { mp }
+	for _, o1 in { a.Position, a.Position + Vector3.new(0, 2, 0) } do
+		for _, o2 in { b.Position, b.Position + Vector3.new(0, 2, 0) } do
+			if not workspace:Raycast(o1, o2 - o1, losParams) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function validTarget(m, myRoot, camPos, camLook, isPlr)
+	if not (m and m.Parent and m:IsA("Model")) then return false, 0 end
+	if m == lp.Character or m.Name == "Boat" then return false, 0 end
+	if m:GetAttribute("PetOwnerId") == lp.UserId then return false, 0 end
+
+	local rp = m.PrimaryPart
+	if not rp then return false, 0 end
+
+	if (rp.Position - myRoot.Position).Magnitude > cfg.kaRange then return false, 0 end
+
+	local toT = rp.Position - camPos
+	if toT.Magnitude < 0.01 then return false, 0 end
+	local dot = camLook:Dot(toT.Unit)
+	if dot < state.minDot then return false, 0 end
+
+	local hum = m:FindFirstChildOfClass("Humanoid")
+	if hum and (hum.Health <= 0 or hum:FindFirstChild("FightProtection")) then return false, 0 end
+
+	if isPlr then
+		local p = Players:GetPlayerFromCharacter(m)
+		if not p or (tonumber(p:GetAttribute("health")) or 1) <= 0 then return false, 0 end
+		if worldSys and type(worldSys.isPvpEnabled) == "function" and not worldSys.isPvpEnabled() then
+			return false, 0
+		end
+		if safeZoneVal and safeZoneVal.Value == true then return false, 0 end
+	end
+
+	if not hasLos(myRoot, rp) then return false, 0 end
+	return true, dot
+end
+
+local function coneTarget()
+	local ch = getChar(lp)
+	local myRoot = ch and ch.PrimaryPart
+	local cam = workspace.CurrentCamera
+	if not (myRoot and cam) then return nil end
+
+	local camPos = cam.CFrame.Position
+	local camLook = cam.CFrame.LookVector
+	local best, bestDot = nil, state.minDot
+
+	if cfg.kaPlrs then
+		local chs = workspace:FindFirstChild("Characters")
+		if chs then
+			for _, m in chs:GetChildren() do
+				local ok, dot = validTarget(m, myRoot, camPos, camLook, true)
+				if ok and dot > bestDot then best, bestDot = m, dot end
+			end
+		end
+	end
+
+	if cfg.kaMobs then
+		local ents = workspace:FindFirstChild("Entities")
+		if ents then
+			for _, m in ents:GetChildren() do
+				local ok, dot = validTarget(m, myRoot, camPos, camLook, false)
+				if ok and dot > bestDot then best, bestDot = m, dot end
+			end
+		end
+	end
+
+	return best
+end
+
+local function hookKa()
+	if state.kaHooked or not cursorMod then return end
+	if type(oldHover) ~= "function" or type(oldAim) ~= "function" then
+		bark("ka", "Cursor hooks unavailable")
+		return
+	end
+	state.kaHooked = true
+
+	cursorMod.getHoveredCharacterOrEntity = function(p)
+		local real = oldHover(p)
+		if real then
+			state.aimTgt = nil
+			return real
+		end
+		if not cfg.ka or state.unloaded then return nil end
+		local tgt = coneTarget()
+		if tgt then
+			state.aimTgt = tgt
+			state.aimExp = os.clock() + 0.15
+			return tgt
+		end
+		state.aimTgt = nil
+		return nil
+	end
+
+	cursorMod.getAimRay = function(...)
+		if cfg.ka and not state.unloaded and state.aimTgt and os.clock() <= state.aimExp and state.aimTgt.Parent and state.aimTgt.PrimaryPart then
+			local cam = workspace.CurrentCamera
+			if cam then
+				local orig = cam.CFrame.Position
+				local dir = state.aimTgt.PrimaryPart.Position - orig
+				if dir.Magnitude > 0.001 then
+					return Ray.new(orig, dir.Unit)
+				end
+			end
+		end
+		return oldAim(...)
+	end
+end
+
+local function unhookKa()
+	if not state.kaHooked then return end
+	state.kaHooked = false
+	state.aimTgt = nil
+	if cursorMod then
+		if oldHover then cursorMod.getHoveredCharacterOrEntity = oldHover end
+		if oldAim then cursorMod.getAimRay = oldAim end
+	end
+end
+
+local function readPlrHp(p, ch)
+	local maxHp = 20
+	if type(cmbCfg) == "table" and type(cmbCfg.maxHealthOf) == "function" then
+		local okM, val = pcall(cmbCfg.maxHealthOf, p)
+		if okM and type(val) == "number" and val > 0 then
+			maxHp = val
+		elseif not okM then
+			bark("plrHp", val)
+		end
+	else
+		local attrMax = tonumber(p:GetAttribute("maxHealth"))
+		if attrMax and attrMax > 0 then maxHp = attrMax end
+	end
+
+	local rawHp = tonumber(p:GetAttribute("health"))
+	if rawHp == nil and ch then
+		rawHp = tonumber(ch:GetAttribute("health"))
+	end
+	if rawHp == nil and ch then
+		local hum = ch:FindFirstChildOfClass("Humanoid")
+		if hum and hum.MaxHealth > 0 then
+			rawHp = hum.Health
+			maxHp = hum.MaxHealth
+		end
+	end
+	local hp = rawHp ~= nil and rawHp or maxHp
+
+	local abs = 0
+	if type(cmbSys) == "table" and type(cmbSys.getAbsorption) == "function" then
+		local okA, val = pcall(cmbSys.getAbsorption, p)
+		if okA and type(val) == "number" and val > 0 then
+			abs = val
+		elseif not okA then
+			bark("plrAbs", val)
+		end
+	end
+
+	return hp, maxHp, abs
+end
+
+local function formatPlrName(p, abs, dist)
+	local base = (type(p.DisplayName) == "string" and #p.DisplayName > 0) and p.DisplayName or p.Name
+	if abs > 0 then
+		base = string.format("%s (+%g)", base, math.floor(abs * 10 + 0.5) / 10)
+	end
+	if cfg.plrDistTag and dist then
+		base = string.format("%s [%ds]", base, math.floor(dist))
+	end
+	return base
+end
+
+local function syncPlrEntry(espSelf, entry, instant)
+	if not (entry and entry.Player and entry.Model) then return 1, 0 end
+	local hp, maxHp, abs = readPlrHp(entry.Player, entry.Model)
+	local ratio = math.clamp(hp / math.max(maxHp, 1), 0, 1)
+	if instant or math.abs(ratio - (entry.LastRatio or -1)) >= 0.001 then
+		espSelf:_animateHealth(entry, ratio, instant)
+	end
+	return hp, abs
+end
+
+local function bindPlrHp(espSelf, entry)
+	local p = entry.Player
+	local ch = entry.Model
+	if p then
+		for _, attr in { "health", "maxHealth", "absorption", "absorptionUntil" } do
+			table.insert(entry.Conns, p:GetAttributeChangedSignal(attr):Connect(function()
+				if espSelf._alive then syncPlrEntry(espSelf, entry, false) end
+			end))
+		end
+	end
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if hum and (not p or p:GetAttribute("health") == nil) and ch:GetAttribute("health") == nil then
+		table.insert(entry.Conns, hum.HealthChanged:Connect(function()
+			if espSelf._alive then syncPlrEntry(espSelf, entry, false) end
+		end))
+		table.insert(entry.Conns, hum:GetPropertyChangedSignal("MaxHealth"):Connect(function()
+			if espSelf._alive then syncPlrEntry(espSelf, entry, false) end
+		end))
+	end
+	syncPlrEntry(espSelf, entry, true)
+end
+
+local passiveSet = {
+	Cow = true,
+	Deer = true,
+	Pig = true,
+	Raccoon = true,
+	Sheep = true,
+	Turkey = true,
+}
+
+local bossSet = {
+	Golem = true,
+	Frostkeeper = true,
+	MeteorGuardian = true,
+	Wreckshell = true,
+	Yulefang = true,
+}
+
+local knownMaxHp = {
+	Cow = 1,
+	Cyclop = 45,
+	Deer = 14,
+	Firepuppy = 14,
+	GatorWarrior = 45,
+	Ghoul = 16,
+	Gobbler = 15,
+	Golem = 176,
+	HoodCreature = 18,
+	Kitsune = 12,
+	Mummy = 14,
+	Pig = 9,
+	Raccoon = 10,
+	Sheep = 9,
+	Skeleton = 15,
+	Tormenter = 10,
+	Turkey = 6,
+}
+
+local colBoss = Color3.fromRGB(255, 200, 40)
+local colHostile = Color3.fromRGB(255, 75, 75)
+local colPassive = Color3.fromRGB(95, 225, 255)
+
+local mobGui = nil
+local mobEntries = {}
+local mobConns = {}
+
+local function readMobHp(m, e)
+	local hp = nil
+	local maxHp = knownMaxHp[m.Name]
+
+	if type(entSys) == "table" and type(entSys.readEntityData) == "function" then
+		local okD, payload = pcall(entSys.readEntityData, m)
+		if okD and type(payload) == "table" then
+			if tonumber(payload.health) ~= nil then hp = tonumber(payload.health) end
+			if tonumber(payload.maxHealth) ~= nil and tonumber(payload.maxHealth) > 0 then
+				maxHp = tonumber(payload.maxHealth)
+			end
+		elseif not okD then
+			bark("mobHp", payload)
+		end
+	end
+
+	if hp == nil then
+		local hum = m:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hp = hum.Health
+			if not maxHp and hum.MaxHealth > 0 then maxHp = hum.MaxHealth end
+		end
+	end
+
+	if hp == nil then return nil, nil end
+	if not maxHp or hp > maxHp then
+		maxHp = math.max(hp, e.seenMaxHp or hp, 1)
+	end
+	e.seenMaxHp = math.max(e.seenMaxHp or 0, maxHp)
+	return hp, e.seenMaxHp
+end
+
+local function delMobEntry(m)
+	local e = mobEntries[m]
+	if not e then return end
+	for _, c in e.conns do pcall(function() c:Disconnect() end) end
+	if e.box then pcall(function() e.box:Destroy() end) end
+	if e.bb then pcall(function() e.bb:Destroy() end) end
+	mobEntries[m] = nil
+end
+
+local function updateMobUi(m)
+	local e = mobEntries[m]
+	if not e then return end
+
+	local hp, maxHp = readMobHp(m, e)
+	local isBoss = bossSet[m.Name] == true or m:GetAttribute("IsBoss") == true or (maxHp ~= nil and maxHp >= 80)
+	local isPassive = not isBoss and passiveSet[m.Name] == true
+
+	e.isBoss = isBoss
+	e.isPassive = isPassive
+	e.box.Color3 = isBoss and colBoss or (isPassive and colPassive or colHostile)
+	e.box.Transparency = isBoss and 0.35 or 0.58
+	e.nameLbl.TextColor3 = isBoss and colBoss or Color3.fromRGB(255, 255, 255)
+
+	if hp ~= nil and maxHp ~= nil then
+		local pct = math.clamp(hp / math.max(maxHp, 1), 0, 1)
+		local bCol = hpCol(pct)
+		e.barBg.Visible = true
+		e.barFill.Size = UDim2.fromScale(pct, 1)
+		e.barFill.BackgroundColor3 = bCol
+		e.hpLbl.Text = string.format("%g/%g", math.floor(hp * 10 + 0.5) / 10, math.floor(maxHp * 10 + 0.5) / 10)
+		e.hpLbl.TextColor3 = bCol
+		e.cooked = hp <= 0
+	else
+		e.barBg.Visible = false
+		e.hpLbl.Text = ""
+		e.cooked = false
+	end
+end
+
+local function addMob(m)
+	if not cfg.mobEsp or not mobGui or not (m and m:IsA("Model")) or mobEntries[m] then return end
+	if m.Name == "Boat" then return end
+	if not cfg.mobPets and m:GetAttribute("PetOwnerId") ~= nil then return end
+	if not cfg.mobPassive and passiveSet[m.Name] then return end
+
+	local okSz, sz = pcall(function() return m:GetExtentsSize() end)
+	if not okSz or typeof(sz) ~= "Vector3" or sz.Magnitude < 0.5 then
+		sz = Vector3.new(3, 4, 3)
+	else
+		sz = Vector3.new(math.clamp(sz.X, 1.5, 24), math.clamp(sz.Y, 1.5, 24), math.clamp(sz.Z, 1.5, 24))
+	end
+
+	local box = Instance.new("BoxHandleAdornment")
+	box.Name = m.Name .. "_Box"
+	box.AlwaysOnTop = true
+	box.ZIndex = 4
+	box.Size = sz
+	box.Color3 = colHostile
+	box.Transparency = 0.58
+	box.Visible = false
+	box.Parent = mobGui
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = m.Name .. "_BB"
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.Size = UDim2.fromOffset(140, 44)
+	bb.StudsOffsetWorldSpace = Vector3.new(0, sz.Y * 0.55 + 1.4, 0)
+	bb.Enabled = false
+	bb.Parent = mobGui
+
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, 0, 0, 15)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.TextSize = 12
+	nameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+	nameLbl.TextStrokeTransparency = 0.25
+	nameLbl.Text = m.Name
+	nameLbl.Parent = bb
+
+	local barBg = Instance.new("Frame")
+	barBg.Size = UDim2.new(0.84, 0, 0, 6)
+	barBg.Position = UDim2.new(0.08, 0, 0, 17)
+	barBg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	barBg.BorderSizePixel = 1
+	barBg.BorderColor3 = Color3.fromRGB(0, 0, 0)
+	barBg.Parent = bb
+
+	local barFill = Instance.new("Frame")
+	barFill.Size = UDim2.fromScale(1, 1)
+	barFill.BackgroundColor3 = Color3.fromRGB(70, 235, 100)
+	barFill.BorderSizePixel = 0
+	barFill.Parent = barBg
+
+	local hpLbl = Instance.new("TextLabel")
+	hpLbl.Size = UDim2.new(1, 0, 0, 14)
+	hpLbl.Position = UDim2.new(0, 0, 0, 25)
+	hpLbl.BackgroundTransparency = 1
+	hpLbl.Font = Enum.Font.GothamSemibold
+	hpLbl.TextSize = 11
+	hpLbl.TextColor3 = Color3.fromRGB(70, 235, 100)
+	hpLbl.TextStrokeTransparency = 0.25
+	hpLbl.Text = ""
+	hpLbl.Parent = bb
+
+	local eConns = {}
+	eConns[#eConns + 1] = m:GetAttributeChangedSignal("EntityData"):Connect(function()
+		if cfg.mobEsp then updateMobUi(m) end
+	end)
+
+	mobEntries[m] = {
+		box = box,
+		bb = bb,
+		nameLbl = nameLbl,
+		barBg = barBg,
+		barFill = barFill,
+		hpLbl = hpLbl,
+		conns = eConns,
+		seenMaxHp = knownMaxHp[m.Name],
+		isBoss = bossSet[m.Name] == true,
+		isPassive = passiveSet[m.Name] == true,
+		cooked = false,
+	}
+
+	updateMobUi(m)
+end
+
+local function resyncMobs()
+	if not cfg.mobEsp then return end
+	local dropList = {}
+	for m in mobEntries do
+		if not m.Parent or (not cfg.mobPets and m:GetAttribute("PetOwnerId") ~= nil) or (not cfg.mobPassive and passiveSet[m.Name]) then
+			dropList[#dropList + 1] = m
+		end
+	end
+	for _, m in dropList do delMobEntry(m) end
+
+	local ents = workspace:FindFirstChild("Entities")
+	if ents then
+		for _, m in ents:GetChildren() do addMob(m) end
+	end
+end
+
+local function stopMobEsp()
+	if state.mobTask then
+		pcall(task.cancel, state.mobTask)
+		state.mobTask = nil
+	end
+	for _, c in mobConns do pcall(function() c:Disconnect() end) end
+	table.clear(mobConns)
+	local snap = {}
+	for m in mobEntries do snap[#snap + 1] = m end
+	for _, m in snap do delMobEntry(m) end
+	if mobGui then
+		pcall(function() mobGui:Destroy() end)
+		mobGui = nil
+	end
+end
+
+local function startMobEsp()
+	stopMobEsp()
+	local ents = workspace:FindFirstChild("Entities")
+	if not ents then
+		bark("mobEsp", "workspace.Entities not found")
+		return false
+	end
+
+	mobGui = safeGui("_vMobEsp")
+	for _, m in ents:GetChildren() do addMob(m) end
+	mobConns[#mobConns + 1] = ents.ChildAdded:Connect(addMob)
+	mobConns[#mobConns + 1] = ents.ChildRemoved:Connect(delMobEntry)
+
+	state.mobTask = task.spawn(function()
+		while cfg.mobEsp and not state.unloaded do
+			local myRp = getRoot(getChar(lp))
+			local myPos = myRp and myRp.Position or nil
+
+			local snap = {}
+			for m, e in mobEntries do snap[#snap + 1] = { m, e } end
+
+			for _, pair in snap do
+				local m, e = pair[1], pair[2]
+				if not m.Parent or (not cfg.mobPets and m:GetAttribute("PetOwnerId") ~= nil) or (not cfg.mobPassive and passiveSet[m.Name]) then
+					delMobEntry(m)
+					continue
+				end
+
+				local rp = getRoot(m)
+				updateMobUi(m)
+
+				local limit = e.isBoss and cfg.bossDist or cfg.mobDist
+				local show = (rp ~= nil and not e.cooked)
+				local dist = nil
+				if show and myPos then
+					dist = (rp.Position - myPos).Magnitude
+					if dist > limit then show = false end
+				end
+
+				if show then
+					if e.box.Adornee ~= rp then e.box.Adornee = rp end
+					e.box.Visible = true
+					if e.bb.Adornee ~= rp then e.bb.Adornee = rp end
+					local prefix = e.isBoss and "[BOSS] " or ""
+					e.nameLbl.Text = dist and string.format("%s%s [%ds]", prefix, m.Name, math.floor(dist)) or (prefix .. m.Name)
+					e.bb.Enabled = true
+				else
+					e.box.Visible = false
+					e.bb.Enabled = false
+				end
+			end
+
+			task.wait(0.2)
+		end
+	end)
+	return true
+end
+
+local oreColors = {
+	coal = Color3.fromRGB(70, 70, 70),
+	copper = Color3.fromRGB(230, 125, 60),
+	iron = Color3.fromRGB(215, 185, 155),
+	gold = Color3.fromRGB(255, 215, 40),
+	redstone = Color3.fromRGB(235, 45, 45),
+	lapis = Color3.fromRGB(50, 105, 255),
+	diamond = Color3.fromRGB(70, 240, 255),
+	emerald = Color3.fromRGB(45, 230, 95),
+	amethyst = Color3.fromRGB(185, 90, 255),
+	mythril = Color3.fromRGB(255, 70, 215),
+	quartz = Color3.fromRGB(240, 235, 225),
+	debris = Color3.fromRGB(255, 95, 40),
+}
+
+local oreIds = {}
+local oreCache = {}
+local oreBoxes = {}
+local oreGui = nil
+
+local function rebuildOreIds()
+	table.clear(oreIds)
+	table.clear(oreCache)
+	if type(blkData) ~= "table" then return end
+
+	local allOn = cfg.oreFilter.All == true
+	local activeKeys = {}
+	for k, v in cfg.oreFilter do
+		if v == true and k ~= "All" then
+			activeKeys[k:lower()] = true
+		end
+	end
+
+	for id, info in blkData do
+		if type(id) == "number" and type(info) == "table" and type(info.name) == "string" then
+			local nm = info.name:lower()
+			local isOre = nm:find("_ore", 1, true) ~= nil or nm:sub(1, 4) == "ore_" or nm:find("ancient_debris", 1, true) ~= nil
+			if not isOre then continue end
+
+			local isCoal = nm:find("coal", 1, true) ~= nil
+			local match = false
+			if allOn then
+				match = (not isCoal) or cfg.oreCoal
+			else
+				for k in activeKeys do
+					if nm:find(k, 1, true) then
+						match = true
+						break
+					end
+				end
+				if isCoal and cfg.oreCoal then match = true end
+			end
+
+			if match then
+				local col = Color3.fromRGB(255, 255, 255)
+				for k, c in oreColors do
+					if nm:find(k, 1, true) then
+						col = c
+						break
+					end
+				end
+				oreIds[id] = col
+			end
+		end
+	end
+end
+
+local function delOreBox(key)
+	local b = oreBoxes[key]
+	if b then
+		pcall(function() b:Destroy() end)
+		oreBoxes[key] = nil
+	end
+end
+
+local function setOreBox(key, x, y, z, col)
+	local b = oreBoxes[key]
+	if b then
+		if b.Color3 ~= col then b.Color3 = col end
+		return
+	end
+	if not oreGui then return end
+	b = Instance.new("BoxHandleAdornment")
+	b.Adornee = workspace.Terrain
+	b.AlwaysOnTop = true
+	b.ZIndex = 5
+	b.Size = Vector3.new(3.8, 3.8, 3.8)
+	b.CFrame = CFrame.new(x * 4, y * 4, z * 4)
+	b.Color3 = col
+	b.Transparency = 0.45
+	b.Parent = oreGui
+	oreBoxes[key] = b
+end
+
+local function stopOreEsp()
+	if state.oreTask then
+		pcall(task.cancel, state.oreTask)
+		state.oreTask = nil
+	end
+	table.clear(oreCache)
+	local snap = {}
+	for k in oreBoxes do snap[#snap + 1] = k end
+	for _, k in snap do delOreBox(k) end
+	if oreGui then
+		pcall(function() oreGui:Destroy() end)
+		oreGui = nil
+	end
+end
+
+local function startOreEsp()
+	stopOreEsp()
+	if not (blkSys and chkSys and blkData and blkState and coordMod) then
+		bark("oreEsp", "chunk or block modules missing")
+		return false
+	end
+
+	rebuildOreIds()
+	oreGui = safeGui("_vOreEsp")
+
+	state.oreTask = task.spawn(function()
+		while cfg.oreEsp and not state.unloaded do
+			local rp = getRoot(getChar(lp))
+			if not rp then
+				task.wait(0.3)
+				continue
+			end
+
+			local list = chkSys.getChunksWithStatus(chkSys.ChunkStatus.Rendered)
+			local active = {}
+			local t0 = os.clock()
+
+			for _, info in list do
+				if not cfg.oreEsp or state.unloaded then break end
+				local ck = info.regionName .. "_" .. info.chunkName
+				active[ck] = true
+				if oreCache[ck] == nil then
+					local res = scanChunk(info.regionName, info.chunkName, oreIds)
+					if res then oreCache[ck] = res end
+					if os.clock() - t0 >= 0.004 then
+						task.wait()
+						t0 = os.clock()
+					end
+				end
+			end
+
+			for ck in oreCache do
+				if not active[ck] then oreCache[ck] = nil end
+			end
+
+			if not cfg.oreEsp or state.unloaded then break end
+
+			local pc = coordMod.coordinatesFromWorkspaceVector3(rp.Position)
+			local px, py, pz = pc.X, pc.Y, pc.Z
+			local maxDistSq = cfg.oreDist * cfg.oreDist
+			local cands = {}
+
+			for _, ores in oreCache do
+				for _, o in ores do
+					local dx, dy, dz = o[1] - px, o[2] - py, o[3] - pz
+					local d2 = dx * dx + dy * dy + dz * dz
+					if d2 <= maxDistSq then
+						local ok, realId = stillBlock(o[1], o[2], o[3], o[4], oreIds)
+						if ok then
+							cands[#cands + 1] = { o[1], o[2], o[3], oreIds[realId], d2 }
+						end
+					end
+				end
+			end
+
+			table.sort(cands, function(a, b) return a[5] < b[5] end)
+
+			local keep = {}
+			local n = math.min(#cands, cfg.oreMax)
+			for i = 1, n do
+				local c = cands[i]
+				local key = c[1] .. "," .. c[2] .. "," .. c[3]
+				keep[key] = true
+				setOreBox(key, c[1], c[2], c[3], c[4])
+			end
+
+			local dropKeys = {}
+			for key in oreBoxes do
+				if not keep[key] then dropKeys[#dropKeys + 1] = key end
+			end
+			for _, key in dropKeys do delOreBox(key) end
+
+			task.wait(0.35)
+		end
+	end)
+	return true
+end
+
+local colChest = Color3.fromRGB(255, 195, 50)
+local colTreasure = Color3.fromRGB(255, 240, 90)
+local colEnder = Color3.fromRGB(185, 85, 255)
+local colSpawner = Color3.fromRGB(255, 70, 70)
+local colFurnace = Color3.fromRGB(160, 195, 225)
+
+local chestIds = {}
+local chestNames = {}
+local chestCache = {}
+local chestEntries = {}
+local chestGui = nil
+
+local function rebuildChestIds()
+	table.clear(chestIds)
+	table.clear(chestNames)
+	table.clear(chestCache)
+
+	chestIds[145], chestNames[145] = colChest, "Chest"
+	chestIds[321], chestNames[321] = colChest, "Trapped Chest"
+	chestIds[660], chestNames[660] = colChest, "Barrel"
+	chestIds[1200], chestNames[1200] = colTreasure, "Treasure Chest"
+	chestIds[262], chestNames[262] = colEnder, "Ender Chest"
+	chestIds[1045], chestNames[1045] = colEnder, "Void Chest"
+
+	if cfg.chestSpawners then
+		chestIds[143], chestNames[143] = colSpawner, "Spawner"
+	end
+	if cfg.chestFurnaces then
+		chestIds[152], chestNames[152] = colFurnace, "Furnace"
+	end
+end
+
+local function delChestEntry(key)
+	local e = chestEntries[key]
+	if not e then return end
+	pcall(function() e.box:Destroy() end)
+	pcall(function() e.bb:Destroy() end)
+	pcall(function() e.att:Destroy() end)
+	chestEntries[key] = nil
+end
+
+local function setChestEntry(key, x, y, z, bid, distStuds)
+	local col = chestIds[bid] or colChest
+	local nm = chestNames[bid] or "Chest"
+	local e = chestEntries[key]
+	if e then
+		if e.box.Color3 ~= col then
+			e.box.Color3 = col
+			e.lbl.TextColor3 = col
+		end
+		e.lbl.Text = string.format("%s [%ds]", nm, distStuds)
+		return
+	end
+	if not chestGui then return end
+
+	local pos = Vector3.new(x * 4, y * 4, z * 4)
+
+	local box = Instance.new("BoxHandleAdornment")
+	box.Adornee = workspace.Terrain
+	box.AlwaysOnTop = true
+	box.ZIndex = 5
+	box.Size = Vector3.new(3.8, 3.8, 3.8)
+	box.CFrame = CFrame.new(pos)
+	box.Color3 = col
+	box.Transparency = 0.42
+	box.Parent = chestGui
+
+	local att = Instance.new("Attachment")
+	att.Name = "_cEspAtt"
+	att.WorldPosition = pos + Vector3.new(0, 2.4, 0)
+	att.Parent = workspace.Terrain
+
+	local bb = Instance.new("BillboardGui")
+	bb.Adornee = att
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.Size = UDim2.fromOffset(130, 18)
+	bb.Parent = chestGui
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.fromScale(1, 1)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 11
+	lbl.TextColor3 = col
+	lbl.TextStrokeTransparency = 0.25
+	lbl.Text = string.format("%s [%ds]", nm, distStuds)
+	lbl.Parent = bb
+
+	chestEntries[key] = { box = box, att = att, bb = bb, lbl = lbl }
+end
+
+local function stopChestEsp()
+	if state.chestTask then
+		pcall(task.cancel, state.chestTask)
+		state.chestTask = nil
+	end
+	table.clear(chestCache)
+	local snap = {}
+	for k in chestEntries do snap[#snap + 1] = k end
+	for _, k in snap do delChestEntry(k) end
+	nukeTerrainAtts()
+	if chestGui then
+		pcall(function() chestGui:Destroy() end)
+		chestGui = nil
+	end
+end
+
+local function startChestEsp()
+	stopChestEsp()
+	if not (blkSys and chkSys and blkState and coordMod) then
+		bark("chestEsp", "chunk or coordinate modules missing")
+		return false
+	end
+
+	rebuildChestIds()
+	chestGui = safeGui("_vChestEsp")
+
+	state.chestTask = task.spawn(function()
+		while cfg.chestEsp and not state.unloaded do
+			local rp = getRoot(getChar(lp))
+			if not rp then
+				task.wait(0.3)
+				continue
+			end
+
+			local list = chkSys.getChunksWithStatus(chkSys.ChunkStatus.Rendered)
+			local active = {}
+			local t0 = os.clock()
+
+			for _, info in list do
+				if not cfg.chestEsp or state.unloaded then break end
+				local ck = info.regionName .. "_" .. info.chunkName
+				active[ck] = true
+				if chestCache[ck] == nil then
+					local res = scanChunk(info.regionName, info.chunkName, chestIds)
+					if res then chestCache[ck] = res end
+					if os.clock() - t0 >= 0.004 then
+						task.wait()
+						t0 = os.clock()
+					end
+				end
+			end
+
+			for ck in chestCache do
+				if not active[ck] then chestCache[ck] = nil end
+			end
+
+			if not cfg.chestEsp or state.unloaded then break end
+
+			local pc = coordMod.coordinatesFromWorkspaceVector3(rp.Position)
+			local px, py, pz = pc.X, pc.Y, pc.Z
+			local maxDistSq = cfg.chestDist * cfg.chestDist
+			local cands = {}
+			local seenCoords = {}
+
+			for _, items in chestCache do
+				for _, o in items do
+					local dx, dy, dz = o[1] - px, o[2] - py, o[3] - pz
+					local d2 = dx * dx + dy * dy + dz * dz
+					if d2 <= maxDistSq then
+						local ok, realId = stillBlock(o[1], o[2], o[3], o[4], chestIds)
+						if ok then
+							local key = o[1] .. "," .. o[2] .. "," .. o[3]
+							seenCoords[key] = true
+							cands[#cands + 1] = { key, o[1], o[2], o[3], realId, d2 }
+						end
+					end
+				end
+			end
+
+			local muts = type(gameShared) == "table" and gameShared.MUTATIONS or nil
+			if type(muts) == "table" then
+				for mKey, chMuts in muts do
+					if type(mKey) == "string" and type(chMuts) == "table" then
+						local reg, chName = mKey:match("^region_(.-)_chunk_(.+)$")
+						if reg and chName then
+							for bName, st in chMuts do
+								local bid = blkState.getBlockId(st)
+								if chestIds[bid] then
+									local okC, pos = pcall(coordMod.coordinatesFromNames, reg, chName, bName)
+									if okC and pos then
+										local x, y, z = pos.X, pos.Y, pos.Z
+										local key = x .. "," .. y .. "," .. z
+										if not seenCoords[key] then
+											local dx, dy, dz = x - px, y - py, z - pz
+											local d2 = dx * dx + dy * dy + dz * dz
+											if d2 <= maxDistSq then
+												seenCoords[key] = true
+												cands[#cands + 1] = { key, x, y, z, bid, d2 }
+											end
+										end
+									elseif not okC then
+										bark("chestCoord", pos)
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+
+			table.sort(cands, function(a, b) return a[6] < b[6] end)
+
+			local keep = {}
+			local n = math.min(#cands, cfg.chestMax)
+			for i = 1, n do
+				local c = cands[i]
+				keep[c[1]] = true
+				setChestEntry(c[1], c[2], c[3], c[4], c[5], math.floor(math.sqrt(c[6]) * 4))
+			end
+
+			local dropKeys = {}
+			for key in chestEntries do
+				if not keep[key] then dropKeys[#dropKeys + 1] = key end
+			end
+			for _, key in dropKeys do delChestEntry(key) end
+
+			task.wait(0.4)
+		end
+	end)
+	return true
+end
+
+local rareKeywords = {
+	{ "mythril", Color3.fromRGB(255, 75, 220) },
+	{ "abyssal", Color3.fromRGB(70, 210, 255) },
+	{ "amethyst", Color3.fromRGB(190, 95, 255) },
+	{ "diamond", Color3.fromRGB(70, 240, 255) },
+	{ "netherite", Color3.fromRGB(255, 110, 60) },
+	{ "emerald", Color3.fromRGB(55, 235, 105) },
+	{ "totem", Color3.fromRGB(255, 215, 50) },
+	{ "gold", Color3.fromRGB(255, 215, 50) },
+	{ "iron", Color3.fromRGB(220, 200, 180) },
+	{ "sword", Color3.fromRGB(255, 145, 75) },
+	{ "pickaxe", Color3.fromRGB(255, 145, 75) },
+	{ "bow", Color3.fromRGB(255, 145, 75) },
+	{ "armor", Color3.fromRGB(130, 195, 255) },
+	{ "helmet", Color3.fromRGB(130, 195, 255) },
+	{ "chestplate", Color3.fromRGB(130, 195, 255) },
+	{ "leggings", Color3.fromRGB(130, 195, 255) },
+	{ "boots", Color3.fromRGB(130, 195, 255) },
+	{ "potion", Color3.fromRGB(255, 120, 190) },
+}
+
+local colDropDefault = Color3.fromRGB(150, 255, 150)
+local colDropEnchanted = Color3.fromRGB(210, 125, 255)
+local colDropDeath = Color3.fromRGB(255, 175, 65)
+
+local dropsGui = nil
+local dropEntries = {}
+local dropConns = {}
+
+local function parseDrop(d)
+	local id, qty, customName = nil, 1, nil
+	local enchanted = false
+	local isDeath = d:GetAttribute("deathDrop") == true
+
+	local raw = d:GetAttribute("dropString")
+	if type(raw) == "string" and raw ~= "" then
+		local ok, tbl = pcall(Http.JSONDecode, Http, raw)
+		if ok and type(tbl) == "table" then
+			id = tonumber(tbl.id)
+			qty = tonumber(tbl.qty) or 1
+			if type(tbl.customName) == "string" and tbl.customName ~= "" then
+				customName = tbl.customName
+			end
+			if type(tbl.enchantments) == "table" and #tbl.enchantments > 0 then
+				enchanted = true
+			end
+		elseif not ok then
+			bark("dropJson", tbl)
+		end
+	end
+
+	local info = id and (itemsData[id] or itemsData[tostring(id)]) or nil
+	local fallbackName = (id and type(itemUtils) == "table" and type(itemUtils.getItemName) == "function")
+		and itemUtils.getItemName(id)
+		or nil
+
+	local displayName = customName
+		or (info and (info.displayName or info.name))
+		or fallbackName
+		or (id and ("Item #" .. tostring(id)))
+		or d.Name
+
+	local rawName = (info and info.name or fallbackName or displayName):lower()
+	local isRare = enchanted or isDeath
+	local col = enchanted and colDropEnchanted
+		or (info and typeof(info.guiColor) == "Color3" and info.guiColor)
+		or (isDeath and colDropDeath)
+		or colDropDefault
+
+	if not enchanted then
+		for _, pair in rareKeywords do
+			if rawName:find(pair[1], 1, true) then
+				col = pair[2]
+				isRare = true
+				break
+			end
+		end
+	end
+
+	local label = displayName
+	if qty > 1 then label = string.format("%s x%d", label, math.floor(qty)) end
+	if enchanted then label = "★ " .. label end
+	if isDeath then label = "[DEATH] " .. label end
+
+	return label, col, isRare
+end
+
+local function delDropEntry(d)
+	local e = dropEntries[d]
+	if not e then return end
+	for _, c in e.conns do pcall(function() c:Disconnect() end) end
+	if e.box then pcall(function() e.box:Destroy() end) end
+	if e.bb then pcall(function() e.bb:Destroy() end) end
+	dropEntries[d] = nil
+end
+
+local function refreshDrop(d)
+	local e = dropEntries[d]
+	if not e then return end
+	local label, col, isRare = parseDrop(d)
+	e.baseLabel = label
+	e.isRare = isRare
+	e.box.Color3 = col
+	e.lbl.TextColor3 = col
+end
+
+local function addDrop(d)
+	if not cfg.dropsEsp or not dropsGui or not d or dropEntries[d] then return end
+
+	local box = Instance.new("BoxHandleAdornment")
+	box.Name = "DropBox"
+	box.AlwaysOnTop = true
+	box.ZIndex = 3
+	box.Size = Vector3.new(1.3, 1.3, 1.3)
+	box.Color3 = colDropDefault
+	box.Transparency = 0.45
+	box.Visible = false
+	box.Parent = dropsGui
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "DropBB"
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.Size = UDim2.fromOffset(160, 20)
+	bb.StudsOffsetWorldSpace = Vector3.new(0, 1.6, 0)
+	bb.Enabled = false
+	bb.Parent = dropsGui
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.fromScale(1, 1)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 11
+	lbl.TextColor3 = colDropDefault
+	lbl.TextStrokeTransparency = 0.25
+	lbl.Text = ""
+	lbl.Parent = bb
+
+	local dConns = {}
+	dConns[#dConns + 1] = d:GetAttributeChangedSignal("dropString"):Connect(function()
+		if cfg.dropsEsp then refreshDrop(d) end
+	end)
+	dConns[#dConns + 1] = d:GetAttributeChangedSignal("deathDrop"):Connect(function()
+		if cfg.dropsEsp then refreshDrop(d) end
+	end)
+
+	dropEntries[d] = {
+		box = box,
+		bb = bb,
+		lbl = lbl,
+		conns = dConns,
+		baseLabel = d.Name,
+		isRare = false,
+	}
+
+	refreshDrop(d)
+end
+
+local function stopDropsEsp()
+	if state.dropsTask then
+		pcall(task.cancel, state.dropsTask)
+		state.dropsTask = nil
+	end
+	for _, c in dropConns do pcall(function() c:Disconnect() end) end
+	table.clear(dropConns)
+	local snap = {}
+	for d in dropEntries do snap[#snap + 1] = d end
+	for _, d in snap do delDropEntry(d) end
+	if dropsGui then
+		pcall(function() dropsGui:Destroy() end)
+		dropsGui = nil
+	end
+end
+
+local function startDropsEsp()
+	stopDropsEsp()
+	local dropsFolder = workspace:FindFirstChild("Drops")
+	if not dropsFolder then
+		bark("dropsEsp", "workspace.Drops not found")
+		return false
+	end
+
+	dropsGui = safeGui("_vDropEsp")
+	for _, d in dropsFolder:GetChildren() do addDrop(d) end
+	dropConns[#dropConns + 1] = dropsFolder.ChildAdded:Connect(addDrop)
+	dropConns[#dropConns + 1] = dropsFolder.ChildRemoved:Connect(delDropEntry)
+
+	state.dropsTask = task.spawn(function()
+		while cfg.dropsEsp and not state.unloaded do
+			local myRp = getRoot(getChar(lp))
+			local myPos = myRp and myRp.Position or nil
+
+			local snap = {}
+			for d, e in dropEntries do snap[#snap + 1] = { d, e } end
+
+			for _, pair in snap do
+				local d, e = pair[1], pair[2]
+				if not d.Parent then
+					delDropEntry(d)
+					continue
+				end
+
+				local rp = getRoot(d)
+				local retiring = d:GetAttribute("pickupRetiring") == true
+				local show = (rp ~= nil and not retiring and (not cfg.dropsValuable or e.isRare))
+				local dist = nil
+
+				if show and myPos then
+					dist = (rp.Position - myPos).Magnitude
+					if dist > cfg.dropsDist then show = false end
+				end
+
+				if show then
+					if e.box.Adornee ~= rp then e.box.Adornee = rp end
+					e.box.Visible = true
+					if e.bb.Adornee ~= rp then e.bb.Adornee = rp end
+					e.lbl.Text = dist and string.format("%s [%ds]", e.baseLabel, math.floor(dist)) or e.baseLabel
+					e.bb.Enabled = true
+				else
+					e.box.Visible = false
+					e.bb.Enabled = false
+				end
+			end
+
+			task.wait(0.2)
+		end
+	end)
+	return true
+end
+
+local win = lib:CreateWindow({
+	Title = "Syntaxis",
+	GameName = "Voxel",
+	Theme = uiState.themeName,
+	ShowLoader = true,
+	LoaderDuration = 2.2,
+	LoaderBlur = true,
+	State = uiState,
+})
+
+local plrEsp = lib:CreateESP({
+	Window = win,
+	Enabled = false,
+	ShowHealthBar = cfg.plrHpBar,
+	ShowCorners = cfg.plrCorners,
+	ShowIcon = cfg.plrIcon,
+	IncludeNPCs = false,
+	MaxDistance = cfg.plrDist,
+	SyncTheme = true,
+})
+
+if plrEsp then
+	plrEsp._bindHumanoid = bindPlrHp
+	local existing = {}
+	for model, entry in plrEsp._entries do
+		existing[#existing + 1] = { model, entry.Player }
+	end
+	for _, pair in existing do
+		plrEsp:_destroyEntry(pair[1])
+		if pair[2] and pair[1] and pair[1].Parent then
+			plrEsp:_trackModel(pair[1], pair[2])
+		end
+	end
+end
+
+local function stopPlrEsp()
+	if state.plrTask then
+		pcall(task.cancel, state.plrTask)
+		state.plrTask = nil
+	end
+	if plrEsp then plrEsp:SetEnabled(false) end
+end
+
+local function startPlrEsp()
+	stopPlrEsp()
+	if not plrEsp then
+		bark("plrEsp", "SyntaxisLib ESP module unavailable")
+		return false
+	end
+	plrEsp:SetEnabled(true)
+	state.plrTask = task.spawn(function()
+		while cfg.plrEsp and not state.unloaded do
+			local myRp = getRoot(getChar(lp))
+			local myPos = myRp and myRp.Position or nil
+
+			local activeModels = {}
+			for _, p in Players:GetPlayers() do
+				if p == lp then continue end
+				local ch = getChar(p)
+				local hp = ch and readPlrHp(p, ch) or 0
+				if not ch or hp <= 0 then
+					if ch and plrEsp._entries[ch] then
+						plrEsp:_destroyEntry(ch)
+					end
+					continue
+				end
+
+				activeModels[ch] = true
+				if not plrEsp._entries[ch] then
+					plrEsp:_trackModel(ch, p)
+				end
+
+				local entry = plrEsp._entries[ch]
+				if entry then
+					local curHp, abs = syncPlrEntry(plrEsp, entry, false)
+					if curHp <= 0 then
+						plrEsp:_destroyEntry(ch)
+						activeModels[ch] = nil
+						continue
+					end
+					local rp = getRoot(ch)
+					local dist = (myPos and rp) and (rp.Position - myPos).Magnitude or nil
+					local text = formatPlrName(p, abs, dist)
+					if entry.NameLbl and entry.NameLbl.Text ~= text then
+						entry.NameLbl.Text = text
+					end
+				end
+			end
+
+			local stale = {}
+			for model in plrEsp._entries do
+				if not activeModels[model] or not model.Parent then
+					stale[#stale + 1] = model
+				end
+			end
+			for _, model in stale do
+				plrEsp:_destroyEntry(model)
+			end
+
+			task.wait(0.15)
+		end
+	end)
+	return true
+end
+
+local function unload()
+	if state.unloaded then return end
+	state.unloaded = true
+	cfg.ka = false
+	cfg.plrEsp = false
+	cfg.mobEsp = false
+	cfg.oreEsp = false
+	cfg.chestEsp = false
+	cfg.dropsEsp = false
+
+	unhookKa()
+	stopPlrEsp()
+	if plrEsp then
+		pcall(function() plrEsp:Destroy() end)
+		plrEsp = nil
+	end
+	stopMobEsp()
+	stopOreEsp()
+	stopChestEsp()
+	stopDropsEsp()
+
+	if env._voxelBySyntaxOff == unload then
+		env._voxelBySyntaxOff = nil
+	end
+	if win then
+		local target = win
+		win = nil
+		pcall(function() target:Destroy() end)
+	end
+end
+env._voxelBySyntaxOff = unload
+
+local combatTab = win:CreateTab("Combat", "Combat")
+local kaCat = combatTab:CreateCategory("Kill Aura", true, 1)
+
+kaCat:CreateToggle("Kill Aura", "Cone melee target redirect via Cursor", cfg.ka, function(on)
+	cfg.ka = on
+	if on then hookKa() else unhookKa() end
+end)
+
+kaCat:CreateToggle("Target Players", "Allow targeting players when PvP is on", cfg.kaPlrs, function(on)
+	cfg.kaPlrs = on
+end)
+
+kaCat:CreateToggle("Target Mobs", "Allow targeting entities in workspace.Entities", cfg.kaMobs, function(on)
+	cfg.kaMobs = on
+end)
+
+kaCat:CreateToggle("Require Line of Sight", "Raycast against workspace.Map", cfg.kaLos, function(on)
+	cfg.kaLos = on
+end)
+
+kaCat:CreateSlider("Range (Studs)", "Maximum target distance", 6, 25, cfg.kaRange, 0.5, function(v)
+	cfg.kaRange = v
+end)
+
+kaCat:CreateSlider("Cone Angle (Deg)", "Max degrees from crosshair", 10, 180, cfg.kaCone, 5, function(v)
+	cfg.kaCone = v
+	state.minDot = math.cos(math.rad(v))
+end)
+
+local visualsTab = win:CreateTab("Visuals", "Visuals")
+
+local plrCat = visualsTab:CreateCategory("Player ESP", true, 1)
+
+local plrToggle
+plrToggle = plrCat:CreateToggle("Enable Player ESP", "Syntaxis 2D corners + animated HP bar", cfg.plrEsp, function(on)
+	cfg.plrEsp = on
+	if on then
+		if not startPlrEsp() then
+			cfg.plrEsp = false
+			plrToggle:SetValue(false, false)
+		end
+	else
+		stopPlrEsp()
+	end
+end)
+
+plrCat:CreateToggle("4-Corner Brackets", "Draw Syntaxis 2D corner brackets", cfg.plrCorners, function(on)
+	cfg.plrCorners = on
+	if plrEsp then plrEsp:SetOption("ShowCorners", on) end
+end)
+
+plrCat:CreateToggle("Health Bar", "Draw animated Syntaxis HP bar", cfg.plrHpBar, function(on)
+	cfg.plrHpBar = on
+	if plrEsp then plrEsp:SetOption("ShowHealthBar", on) end
+end)
+
+plrCat:CreateToggle("Avatar Icon", "Show player headshot above nameplate", cfg.plrIcon, function(on)
+	cfg.plrIcon = on
+	if plrEsp then plrEsp:SetOption("ShowIcon", on) end
+end)
+
+plrCat:CreateToggle("Show Distance", "Append stud distance to player name", cfg.plrDistTag, function(on)
+	cfg.plrDistTag = on
+end)
+
+plrCat:CreateSlider("Max Distance", "Player ESP visibility range (studs)", 100, 2000, cfg.plrDist, 50, function(v)
+	cfg.plrDist = v
+	if plrEsp then plrEsp:SetOption("MaxDistance", v) end
+end)
+
+local mobCat = visualsTab:CreateCategory("Mob & Boss ESP", false, 2)
+
+local mobToggle
+mobToggle = mobCat:CreateToggle("Enable Mob ESP", "3D boxes and HP bars for entities", cfg.mobEsp, function(on)
+	cfg.mobEsp = on
+	if on then
+		if not startMobEsp() then
+			cfg.mobEsp = false
+			mobToggle:SetValue(false, false)
+		end
+	else
+		stopMobEsp()
+	end
+end)
+
+mobCat:CreateToggle("Show Passive Mobs", "Include Cow, Deer, Pig, Sheep, Turkey, Raccoon", cfg.mobPassive, function(on)
+	cfg.mobPassive = on
+	resyncMobs()
+end)
+
+mobCat:CreateToggle("Show Pets", "Include player-owned pets", cfg.mobPets, function(on)
+	cfg.mobPets = on
+	resyncMobs()
+end)
+
+mobCat:CreateSlider("Mob Distance", "Max distance for regular mobs (studs)", 50, 1000, cfg.mobDist, 25, function(v)
+	cfg.mobDist = v
+end)
+
+mobCat:CreateSlider("Boss Distance", "Max distance for bosses (studs)", 200, 2500, cfg.bossDist, 50, function(v)
+	cfg.bossDist = v
+end)
+
+local oreCat = visualsTab:CreateCategory("Ore ESP", false, 3)
+
+local oreToggle
+oreToggle = oreCat:CreateToggle("Enable Ore ESP", "Chunk-scanned underground ore boxes", cfg.oreEsp, function(on)
+	cfg.oreEsp = on
+	if on then
+		if not startOreEsp() then
+			cfg.oreEsp = false
+			oreToggle:SetValue(false, false)
+		end
+	else
+		stopOreEsp()
+	end
+end)
+
+oreCat:CreateToggle("Show Coal", "Include coal ore in scans", cfg.oreCoal, function(on)
+	cfg.oreCoal = on
+	rebuildOreIds()
+end)
+
+oreCat:CreateMultiDropdown(
+	"Ore Filter",
+	"Filter ore types to highlight",
+	{ "All", "Diamond", "Emerald", "Mythril", "Debris", "Amethyst", "Gold", "Redstone", "Lapis", "Iron", "Copper", "Quartz", "Coal" },
+	cfg.oreFilter,
+	function(selected)
+		cfg.oreFilter = selected
+		rebuildOreIds()
+	end
+)
+
+oreCat:CreateSlider("Range (Blocks)", "Max ore scan radius (1 block = 4 studs)", 16, 96, cfg.oreDist, 4, function(v)
+	cfg.oreDist = v
+end)
+
+oreCat:CreateSlider("Max Boxes", "Cap closest rendered ore boxes", 20, 300, cfg.oreMax, 10, function(v)
+	cfg.oreMax = v
+end)
+
+local chestCat = visualsTab:CreateCategory("Chest & Spawner ESP", false, 4)
+
+local chestToggle
+chestToggle = chestCat:CreateToggle("Enable Chest ESP", "Generated + player-placed containers", cfg.chestEsp, function(on)
+	cfg.chestEsp = on
+	if on then
+		if not startChestEsp() then
+			cfg.chestEsp = false
+			chestToggle:SetValue(false, false)
+		end
+	else
+		stopChestEsp()
+	end
+end)
+
+chestCat:CreateToggle("Show Spawners", "Highlight mob spawner blocks", cfg.chestSpawners, function(on)
+	cfg.chestSpawners = on
+	rebuildChestIds()
+end)
+
+chestCat:CreateToggle("Show Furnaces", "Highlight furnace blocks", cfg.chestFurnaces, function(on)
+	cfg.chestFurnaces = on
+	rebuildChestIds()
+end)
+
+chestCat:CreateSlider("Range (Blocks)", "Max container scan radius (1 block = 4 studs)", 16, 120, cfg.chestDist, 4, function(v)
+	cfg.chestDist = v
+end)
+
+chestCat:CreateSlider("Max Boxes", "Cap closest rendered container boxes", 20, 250, cfg.chestMax, 10, function(v)
+	cfg.chestMax = v
+end)
+
+local dropsCat = visualsTab:CreateCategory("Drops ESP", false, 5)
+
+local dropsToggle
+dropsToggle = dropsCat:CreateToggle("Enable Drops ESP", "Highlight dropped items in workspace.Drops", cfg.dropsEsp, function(on)
+	cfg.dropsEsp = on
+	if on then
+		if not startDropsEsp() then
+			cfg.dropsEsp = false
+			dropsToggle:SetValue(false, false)
+		end
+	else
+		stopDropsEsp()
+	end
+end)
+
+dropsCat:CreateToggle("Valuable Only", "Only show rare, enchanted, or death drops", cfg.dropsValuable, function(on)
+	cfg.dropsValuable = on
+end)
+
+dropsCat:CreateSlider("Max Distance", "Max distance for item drops (studs)", 50, 1000, cfg.dropsDist, 25, function(v)
+	cfg.dropsDist = v
+end)
+
+local miscTab = win:CreateTab("Misc", "Misc")
+local hubCat = miscTab:CreateCategory("Hub Controls", true, 1)
+
+hubCat:CreateKeybind("Toggle Menu", "Press key to show or hide Syntaxis", Enum.KeyCode.RightControl, function(_, pressed)
+	if pressed and win then win:Toggle() end
+end)
+
+hubCat:CreateButton("Unload Hub", "Restore hooks and destroy all ESPs", "Unload", unload)
+
+win:CreateSettingsTab("Settings", "Settings", {})
+
+if win.ScreenGui then
+	win.ScreenGui.Destroying:Connect(unload)
+	win.ScreenGui.AncestryChanged:Connect(function(_, parent)
+		if not parent then unload() end
+	end)
+end
+
+win:Initialize()
+win:Notify({
+	Title = "Syntaxis Voxel",
+	Content = "Loaded cleanly. Press RightControl to toggle.",
+	Duration = 3,
+})
